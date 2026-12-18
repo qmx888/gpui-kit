@@ -1214,6 +1214,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.snapshot()
     }
 
+    /// Scroll so the caret is visible.
+    ///
+    /// A caret placed from outside (vim's `G`, a saved position) only moves the
+    /// caret; without this the view would stay where it was and the jump would
+    /// look like it did nothing.
+    pub fn scroll_cursor_into_view(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to(self.cursor(), None, cx);
+    }
+
     /// Replace the undo/redo stacks from a saved snapshot. Returns false and
     /// leaves the stacks untouched when the bytes are from another format.
     pub fn restore_history_snapshot(&mut self, json: &str) -> bool {
