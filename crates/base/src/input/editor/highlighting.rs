@@ -67,6 +67,15 @@ pub trait InputHighlighter {
 
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange>;
 
+    /// An owned, type-erased handle to the parser's current syntax tree.
+    ///
+    /// Base must not depend on a concrete parser, so the editor exposes the
+    /// handle as `Any` and callers downcast it to their own tree type. The
+    /// default is `None`: a highlighter without a tree has nothing to return.
+    fn syntax_tree_handle(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+
     /// Return the fold ranges that touch the lines of `range`, a byte range
     /// of `text` just edited. The editor drops every candidate on those lines
     /// before merging these in, so a range ending on them belongs here even

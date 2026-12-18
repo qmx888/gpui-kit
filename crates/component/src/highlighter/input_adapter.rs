@@ -210,6 +210,14 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         self.inner.borrow().language().clone()
     }
 
+    fn syntax_tree_handle(&self) -> Option<Box<dyn std::any::Any>> {
+        self.inner
+            .borrow()
+            .tree()
+            .cloned()
+            .map(|tree| Box::new(tree) as Box<dyn std::any::Any>)
+    }
+
     fn update(
         &mut self,
         edit: Option<BaseInputEdit>,

@@ -3,12 +3,107 @@ use web_time::Instant;
 
 use super::auto_close::AutoClosedPairs;
 use crate::input::change::Change;
+use serde::{Deserialize, Serialize};
 
-use super::cursor::CursorSelection;
+use super::cursor::{CursorSelection, Selection};
 
 const MAX_UNDO_TRANSACTIONS: usize = 1000;
 const MAX_CHANGES_PER_TRANSACTION: usize = 1000;
 
+const HISTORY_FORMAT: u32 = 1;
+
+/// One transaction in the persisted undo/redo format. Cursors and
+/// auto-closed-pair snapshots are intentionally not carried: they describe a
+/// view the restored editor no longer has, and the text edits are what must
+/// survive a restart.
+#[derive(Serialize, Deserialize)]
+struct HistoryTransaction {
+    intent: u8,
+    last_batch_len: usize,
+    recorded_changes: usize,
+    changes: Vec<HistoryChange>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HistoryChange {
+    old: (usize, usize),
+    old_text: String,
+    new: (usize, usize),
+    new_text: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct HistorySnapshot {
+    format: u32,
+    undo: Vec<HistoryTransaction>,
+    redo: Vec<HistoryTransaction>,
+}
+
+fn intent_to_u8(intent: EditIntent) -> u8 {
+    match intent {
+        EditIntent::Typing => 0,
+        EditIntent::Backspace => 1,
+        EditIntent::DeleteForward => 2,
+        EditIntent::Atomic => 3,
+    }
+}
+
+fn intent_from_u8(value: u8) -> Option<EditIntent> {
+    match value {
+        0 => Some(EditIntent::Typing),
+        1 => Some(EditIntent::Backspace),
+        2 => Some(EditIntent::DeleteForward),
+        3 => Some(EditIntent::Atomic),
+        _ => None,
+    }
+}
+
+fn transaction_to_history(transaction: &UndoTransaction) -> HistoryTransaction {
+    HistoryTransaction {
+        intent: intent_to_u8(transaction.intent),
+        last_batch_len: transaction.last_batch_len,
+        recorded_changes: transaction.recorded_changes,
+        changes: transaction
+            .changes
+            .iter()
+            .map(|change| HistoryChange {
+                old: (change.old_range.start, change.old_range.end),
+                old_text: change.old_text.clone(),
+                new: (change.new_range.start, change.new_range.end),
+                new_text: change.new_text.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn transaction_from_history(transaction: HistoryTransaction) -> Option<UndoTransaction> {
+    if transaction.changes.is_empty() {
+        return None;
+    }
+    let intent = intent_from_u8(transaction.intent)?;
+    let changes: Vec<Change> = transaction
+        .changes
+        .into_iter()
+        .map(|change| {
+            Change::new(
+                Selection::new(change.old.0, change.old.1),
+                &change.old_text,
+                Selection::new(change.new.0, change.new.1),
+                &change.new_text,
+            )
+        })
+        .collect();
+    Some(UndoTransaction {
+        intent,
+        last_batch_len: transaction.last_batch_len.clamp(1, changes.len()),
+        recorded_changes: transaction.recorded_changes.max(changes.len()),
+        changes,
+        selections_before: None,
+        selections_after: None,
+        auto_closed_pairs_before: None,
+        auto_closed_pairs_after: None,
+    })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EditIntent {
     Typing,
@@ -403,6 +498,47 @@ impl UndoManager {
     pub(super) fn undo_count(&self) -> usize {
         self.undo_transactions.len()
     }
+    /// The undo/redo stacks as versioned JSON. `None` when both are empty.
+    pub(super) fn snapshot(&self) -> Option<String> {
+        if self.undo_transactions.is_empty() && self.redo_transactions.is_empty() {
+            return None;
+        }
+        let snapshot = HistorySnapshot {
+            format: HISTORY_FORMAT,
+            undo: self.undo_transactions.iter().map(transaction_to_history).collect(),
+            redo: self.redo_transactions.iter().map(transaction_to_history).collect(),
+        };
+        serde_json::to_string(&snapshot).ok()
+    }
+
+    /// Replace both stacks from a snapshot. A different format, or bytes that
+    /// do not parse, leave the existing history untouched and return false.
+    pub(super) fn restore_history(&mut self, json: &str) -> bool {
+        let Ok(snapshot) = serde_json::from_str::<HistorySnapshot>(json) else {
+            return false;
+        };
+        if snapshot.format != HISTORY_FORMAT {
+            return false;
+        }
+        let undo: Vec<UndoTransaction> = snapshot
+            .undo
+            .into_iter()
+            .filter_map(transaction_from_history)
+            .collect();
+        let redo: Vec<UndoTransaction> = snapshot
+            .redo
+            .into_iter()
+            .filter_map(transaction_from_history)
+            .collect();
+        self.undo_transactions = undo;
+        self.redo_transactions = redo;
+        self.transaction_depth = 0;
+        self.pending = None;
+        self.pending_intent = None;
+        self.coalescing_boundary = false;
+        self.last_changed_at = None;
+        true
+    }
 }
 
 impl UndoTransaction {
@@ -651,5 +787,28 @@ mod tests {
             [typing_change(0, &"a".repeat(MAX_CHANGES_PER_TRANSACTION))]
         );
         assert!(manager.undo().is_none());
+    }
+
+    #[test]
+    fn history_snapshot_roundtrips_changes() {
+        let mut manager = UndoManager::new();
+        manager.record_transaction(typing_change(0, "a"), EditIntent::Typing);
+        manager.record_transaction(typing_change(1, "b"), EditIntent::Typing);
+        let json = manager.snapshot().expect("a non-empty stack saves");
+        let mut restored = UndoManager::new();
+        assert!(restored.restore_history(&json));
+        let replayed = restored.undo().expect("the restored stack undoes");
+        assert_eq!(replayed.changes.len(), 1);
+    }
+
+    #[test]
+    fn a_foreign_history_format_is_dropped_whole() {
+        let mut manager = UndoManager::new();
+        manager.record_transaction(typing_change(0, "a"), EditIntent::Typing);
+        let before = manager.undo_count();
+        assert!(!manager.restore_history("{\"format\":999,\"undo\":[],\"redo\":[]}"));
+        assert_eq!(manager.undo_count(), before);
+        assert!(!manager.restore_history("not json"));
+        assert_eq!(manager.undo_count(), before);
     }
 }

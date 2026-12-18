@@ -13,7 +13,7 @@ use crate::input::{
 pub(super) const PLAIN_MOVE_REACHES_EDGE: bool = cfg!(target_os = "macos");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MoveDirection {
+pub enum MoveDirection {
     Up,
     Down,
 }

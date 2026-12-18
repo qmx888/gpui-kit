@@ -1209,6 +1209,29 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.set_group_interval(interval);
         self
     }
+    /// The undo/redo stacks as versioned JSON, or `None` when both are empty.
+    pub fn history_snapshot(&self) -> Option<String> {
+        self.undo_manager.snapshot()
+    }
+
+    /// Replace the undo/redo stacks from a saved snapshot. Returns false and
+    /// leaves the stacks untouched when the bytes are from another format.
+    pub fn restore_history_snapshot(&mut self, json: &str) -> bool {
+        self.undo_manager.restore_history(json)
+    }
+
+    /// The current language, the highlighter's syntax tree (type-erased), and
+    /// a copy of the text. `None` for a mode without a highlighter or a
+    /// highlighter that has not parsed yet. Callers downcast the tree to their
+    /// parser's type; base stays independent of any concrete parser.
+    pub fn syntax_tree<T: 'static>(&self) -> Option<(SharedString, T, Rope)> {
+        let highlighter_rc = self.mode.highlighter()?;
+        let highlighter = highlighter_rc.borrow();
+        let highlighter = highlighter.as_ref()?;
+        let tree: Box<dyn std::any::Any> = highlighter.syntax_tree_handle()?;
+        let tree = *tree.downcast::<T>().ok()?;
+        Some((highlighter.language(), tree, self.text.clone()))
+    }
 
     /// Set placeholder
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
@@ -3519,7 +3542,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Scroll to make the given offset visible.
     ///
     /// If `direction` is Some, will keep edges at the same side.
-    pub(crate) fn scroll_to(
+    pub fn scroll_to(
         &mut self,
         offset: usize,
         direction: Option<MoveDirection>,
